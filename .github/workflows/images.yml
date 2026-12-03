@@ -59,3 +59,28 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha,scope=${{ matrix.app }}
           cache-to: type=gha,mode=max,scope=${{ matrix.app }}
+  deploy:
+    needs: image                       # attend que les 2 images (api et web) soient publiées
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    environment: production            # donne accès aux secrets et applique les règles de B3
+    concurrency:
+      group: production                # jamais deux déploiements en même temps
+      cancel-in-progress: false
+    permissions:
+      contents: read                   # ce job n'a pas besoin de publier d'image
+    steps:
+      - name: Préparer la connexion SSH
+        env:
+          SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+        run: |
+          mkdir -p ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/id_ed25519
+          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/id_ed25519
+
+      - name: Déployer ${{ github.ref_name }}
+        env:
+          HOST: ${{ secrets.DEPLOY_HOST }}
+        run: ssh -o BatchMode=yes deploy@"$HOST" "${GITHUB_REF_NAME#v}"
