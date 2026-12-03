@@ -215,8 +215,21 @@ unset ADMIN_PASSWORD    # supprime la variable de la mémoire du shell
 
 ## 14. Mettre à jour l'application
 
-```bash
-cd /opt/techticket
-git pull
-docker compose -f docker-compose.prod.yml --env-file .env.prod up -d --build
+## Mettre à jour l'application
+
+1. Vérifier sur GHCR que la version existe (ex. `0.2.0`)
+2. Sur le serveur :
+   ```bash
+   cd /opt/techticket
+   git pull                                         # si docker-compose.prod.yml a changé
+   sed -i "s/^TAG=.*/TAG=0.2.0/" .env.prod
+   docker compose -f docker-compose.prod.yml --env-file .env.prod pull
+   docker compose -f docker-compose.prod.yml --env-file .env.prod up -d
+   ```
+3. Vérifier : `ps -a` (tout healthy, migrate Exited 0), puis /api/health
+
+## Revenir à la version précédente (rollback)
+
+Même procédure, avec l'ancien numéro de version dans `TAG`.
+⚠️ Le rollback ne défait pas les migrations : elles doivent rester compatibles avec la version précédente.
 ```

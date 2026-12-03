@@ -34,7 +34,7 @@ async function main() {
     const prisma = new PrismaClient({ adapter: new PrismaPg({connectionString: databaseUrl})})
 
     try {
-        // 1. Doonée de référence (idempotent)
+        // 1. Donnée de référence (idempotent)
         for (const name of CATEGORIES) {
             await prisma.category.upsert({ where: { name }, update: {}, create: { name }});
         }
