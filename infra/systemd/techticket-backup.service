@@ -1,0 +1,10 @@
+[Unit]
+Description=Sauvegarde de la base TechTicket
+# Docker doit être démarré pour accéder au conteneur postgres
+Wants=docker.service
+After=docker.service
+
+[Service]
+# Le script s'exécute une fois puis se termine (ce n'est pas un démon)
+Type=oneshot
+ExecStart=/opt/techticket/scripts/backup.sh
