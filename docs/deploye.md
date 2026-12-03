@@ -212,24 +212,127 @@ unset ADMIN_PASSWORD    # supprime la variable de la mémoire du shell
 |---|---|---|
 | 20/10/2026 | Création et sécurisation du serveur | Ny Haja |
 | 29/10/2026 | premier déploiement en production | Ny Haja |
+| 03/12/2026 | Déploiement continu sur tag (v0.1.1) | Ny Haja |
 
-## 14. Mettre à jour l'application
+## 14. Déploiement d'une nouvelle version (CD)
 
-## Mettre à jour l'application
+Le déploiement est automatique sur **tag SemVer** : GitHub Actions construit les images, puis lance `scripts/deploy.sh` sur le serveur via SSH.
 
-1. Vérifier sur GHCR que la version existe (ex. `0.2.0`)
-2. Sur le serveur :
-   ```bash
-   cd /opt/techticket
-   git pull                                         # si docker-compose.prod.yml a changé
-   sed -i "s/^TAG=.*/TAG=0.2.0/" .env.prod
-   docker compose -f docker-compose.prod.yml --env-file .env.prod pull
-   docker compose -f docker-compose.prod.yml --env-file .env.prod up -d
-   ```
-3. Vérifier : `ps -a` (tout healthy, migrate Exited 0), puis /api/health
-
-## Revenir à la version précédente (rollback)
-
-Même procédure, avec l'ancien numéro de version dans `TAG`.
-⚠️ Le rollback ne défait pas les migrations : elles doivent rester compatibles avec la version précédente.
 ```
+git tag vX.Y.Z → images.yml : image (api, web) → GHCR
+               → job deploy (environnement « production ») → ssh deploy@<domaine> X.Y.Z
+               → scripts/deploy.sh : pull, up -d, healthcheck HTTPS, rollback auto si échec
+```
+
+### Déployer
+
+```bash
+git switch main && git pull
+git tag vX.Y.Z
+git push origin vX.Y.Z
+```
+
+Puis dans **Actions** : approuver le job `deploy` (*Review deployments*) et vérifier `✅ Version X.Y.Z en ligne`.
+
+Sur le serveur : `cat /opt/techticket/.env.version` → `TAG=X.Y.Z`.
+
+> ⚠️ `deploy.sh` ne fait pas de `git pull` : une modification de `docker-compose.prod.yml`
+> ou du serveur nécessite un `git pull` manuel dans `/opt/techticket` (utilisateur nominatif) **avant** le tag.
+
+### Déployer à la main (secours)
+
+```bash
+cd /opt/techticket
+./scripts/deploy.sh X.Y.Z
+```
+
+Le script :
+1. refuse toute version qui n'est pas au format `X.Y.Z` ;
+2. écrit `TAG=X.Y.Z` dans `.env.version`, puis `pull` et `up -d` ;
+3. vérifie `https://<domaine>/api/health` pendant 2 minutes ;
+4. en cas d'échec, revient automatiquement à la version précédente et sort en code 1.
+
+### Revenir à une version précédente (rollback)
+
+```bash
+./scripts/deploy.sh <version précédente>      # l'image existe déjà sur GHCR : pas besoin de nouveau tag
+```
+
+⚠️ Le rollback ne défait pas les migrations : elles doivent rester compatibles avec la version précédente.
+
+### Fichiers de configuration sur le serveur
+
+| Fichier | Contenu | Droits |
+|---|---|---|
+| `.env.prod` | secrets (voir `.env.prod.example`) | `nyhaja:techticket` 640 |
+| `.env.version` | `TAG=X.Y.Z`, version déployée (écrit par `deploy.sh`) | `nyhaja:techticket` 664 |
+
+Alias pratique (dans `~/.bashrc`, à utiliser depuis `/opt/techticket`) :
+
+```bash
+alias dcp='docker compose -f docker-compose.prod.yml --env-file .env.prod --env-file .env.version'
+```
+
+### Mise en place (une seule fois)
+
+**Sur le serveur : utilisateur `deploy`**
+
+```bash
+sudo groupadd techticket
+sudo usermod -aG techticket <utilisateur>
+sudo adduser --disabled-password --comment "" deploy
+sudo usermod -aG docker,techticket deploy        # ⚠️ groupe docker = équivalent root → clé restreinte ci-dessous
+
+cd /opt/techticket
+grep '^TAG=' .env.prod > .env.version && sed -i '/^TAG=/d' .env.prod
+sudo chgrp techticket .env.prod .env.version
+sudo chmod 640 .env.prod
+sudo chmod 664 .env.version
+```
+
+Ajouter `deploy` à la ligne `AllowUsers` du fichier de durcissement SSH, puis `sudo sshd -t && sudo systemctl reload ssh`.
+
+**Clé SSH réservée à GitHub Actions**
+
+Sur le poste local : `ssh-keygen -t ed25519 -f ~/.ssh/techticket_ci -C "github-actions-deploy"` (sans passphrase).
+
+Sur le serveur, `/home/deploy/.ssh/authorized_keys` (une seule ligne, aucun espace entre les options) :
+
+```
+restrict,command="/opt/techticket/scripts/deploy.sh" ssh-ed25519 AAAA… github-actions-deploy
+```
+
+```bash
+sudo chown -R deploy:deploy /home/deploy/.ssh
+sudo chmod 700 /home/deploy/.ssh
+sudo chmod 600 /home/deploy/.ssh/authorized_keys
+```
+
+✅ Vérifications depuis le poste local :
+- `ssh -i ~/.ssh/techticket_ci deploy@<domaine> X.Y.Z` → `✅ Version X.Y.Z en ligne`
+- `ssh -i ~/.ssh/techticket_ci deploy@<domaine> ls` → `❌ Version invalide`
+- `ssh -i ~/.ssh/techticket_ci deploy@<domaine>` → `PTY allocation request failed` puis `❌ Version invalide` (aucun shell)
+
+**GitHub : Settings → Environments → `production`**
+
+- Deployment branches and tags : règle de tag `v*`
+- Required reviewers : soi-même
+- Secrets :
+
+| Secret | Valeur |
+|---|---|
+| `DEPLOY_HOST` | `<domaine>` (le même nom partout) |
+| `DEPLOY_SSH_KEY` | clé privée complète : `Get-Content ~/.ssh/techticket_ci -Raw \| Set-Clipboard` (Windows) |
+| `DEPLOY_KNOWN_HOSTS` | sur le serveur : `echo "<domaine> $(cut -d' ' -f1,2 /etc/ssh/ssh_host_ed25519_key.pub)"` |
+
+Une fois les secrets enregistrés et un déploiement réussi, supprimer `techticket_ci` du poste local.
+
+### Dépannage du déploiement
+
+| Message | Cause |
+|---|---|
+| `Load key …: error in libcrypto` | `DEPLOY_SSH_KEY` abîmée au copier-coller : la recopier avec `-Raw \| Set-Clipboard` |
+| `Permission denied (publickey)` | ligne `authorized_keys` mal formée (`sudo ssh-keygen -lf` doit afficher une empreinte), ou `deploy` absent de `AllowUsers` |
+| `Host key verification failed` | `DEPLOY_KNOWN_HOSTS` ne commence pas par le même nom que `DEPLOY_HOST` |
+| Job `deploy` en attente | approbation requise, ou le tag ne correspond pas à la règle `v*` |
+| `❌ Version invalide` | tag hors format `vX.Y.Z` (ex. `v0.2`, `v1.0.0-rc.1`) |
