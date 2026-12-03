@@ -213,6 +213,7 @@ unset ADMIN_PASSWORD    # supprime la variable de la mémoire du shell
 | 20/10/2026 | Création et sécurisation du serveur | Ny Haja |
 | 29/10/2026 | premier déploiement en production | Ny Haja |
 | 03/12/2026 | Déploiement continu sur tag (v0.1.1) | Ny Haja |
+| 03/12/2026 | Sauvegardes automatiques + test de restauration | Ny Haja |
 
 ## 14. Déploiement d'une nouvelle version (CD)
 
@@ -336,3 +337,110 @@ Une fois les secrets enregistrés et un déploiement réussi, supprimer `techtic
 | `Host key verification failed` | `DEPLOY_KNOWN_HOSTS` ne commence pas par le même nom que `DEPLOY_HOST` |
 | Job `deploy` en attente | approbation requise, ou le tag ne correspond pas à la règle `v*` |
 | `❌ Version invalide` | tag hors format `vX.Y.Z` (ex. `v0.2`, `v1.0.0-rc.1`) |
+
+## 15. Sauvegardes et restauration
+
+### Fonctionnement
+
+| Élément | Détail |
+|---|---|
+| Script | `scripts/backup.sh` : `pg_dump -Fc` dans le conteneur postgres, vérification `pg_restore --list`, rotation |
+| Planification | timer systemd `techticket-backup.timer` : chaque nuit à 3 h 15 (+ 0 à 10 min), rattrapage si le serveur était éteint |
+| Stockage serveur | `/var/backups/techticket/techticket-AAAA-MM-JJ_HHMM.dump`, conservation **7 jours** (`root:techticket`, 640) |
+| Copie hors site | PC local : `$HOME\Backups\TechTicket`, tâche planifiée Windows à 9 h, conservation **30 jours** |
+| Alerte | healthchecks.io (check `techticket-backup`, cron `15 3 * * *`, Europe/Paris, grâce 1 h) : e-mail si aucun ping |
+
+Commandes utiles (serveur) :
+
+```bash
+sudo ./scripts/backup.sh                                     # sauvegarde immédiate
+systemctl list-timers techticket-backup.timer                # prochaine exécution
+sudo journalctl -u techticket-backup.service -n 20 --no-pager
+ls -lh /var/backups/techticket
+```
+
+### Mise en place (une seule fois)
+
+**Serveur**
+
+```bash
+cd /opt/techticket && git pull
+sudo install -d -m 2750 -o root -g techticket /var/backups/techticket    # setgid : les fichiers héritent du groupe
+sudo cp infra/systemd/techticket-backup.service infra/systemd/techticket-backup.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now techticket-backup.timer
+```
+
+Healthchecks.io : créer le check, puis ajouter l'URL de ping dans `.env.prod` (jamais dans le dépôt) :
+
+```bash
+echo 'HEALTHCHECK_BACKUP_URL=https://hc-ping.com/<uuid>' >> .env.prod     # ⚠️ deux >>
+```
+
+Test de l'alerte : `curl -fsS https://hc-ping.com/<uuid>/fail` → e-mail « DOWN », puis `sudo systemctl start techticket-backup.service` → e-mail « UP ».
+
+**PC local (Windows)**
+
+1. Agent SSH (la clé personnelle a une passphrase ; la tâche planifiée ne peut pas la saisir) :
+   ```powershell
+   # PowerShell administrateur, une fois
+   Get-Service ssh-agent | Set-Service -StartupType Automatic
+   Start-Service ssh-agent
+   # PowerShell normal
+   ssh-add $HOME\.ssh\id_ed25519
+   ```
+2. Script `$HOME\Backups\TechTicket\pull-backups.ps1` (hors dépôt) : `scp -p -o BatchMode=yes "<utilisateur>@<domaine>:/var/backups/techticket/*.dump"`, rotation 30 jours, journal dans `pull.log`.
+3. Tâche planifiée :
+   ```powershell
+   $action   = New-ScheduledTaskAction -Execute "powershell.exe" `
+               -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$HOME\Backups\TechTicket\pull-backups.ps1`""
+   $trigger  = New-ScheduledTaskTrigger -Daily -At 9am
+   $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable
+   Register-ScheduledTask -TaskName "TechTicket - copie des sauvegardes" -Action $action -Trigger $trigger -Settings $settings
+   ```
+
+🔒 Les sauvegardes contiennent les données de la base (dont les hash de mots de passe) : disque du PC chiffré (BitLocker).
+
+### Test de restauration (sur le PC, sans toucher à la production)
+
+À refaire **chaque trimestre** et après tout changement du schéma ou du script.
+
+```powershell
+docker run -d --name tt-restore -e POSTGRES_USER=techticket -e POSTGRES_PASSWORD=restore -e POSTGRES_DB=techticket postgres:17
+docker exec tt-restore pg_isready -U techticket                # jusqu'à "accepting connections"
+
+$dump = Get-ChildItem "$HOME\Backups\TechTicket\techticket-*.dump" | Sort-Object LastWriteTime | Select-Object -Last 1
+docker cp $dump.FullName tt-restore:/tmp/backup.dump
+docker exec tt-restore pg_restore -U techticket -d techticket --no-owner --exit-on-error /tmp/backup.dump
+
+$sql = 'SELECT (SELECT count(*) FROM "User") AS users, (SELECT count(*) FROM "Category") AS categories, (SELECT count(*) FROM "Priority") AS priorities, (SELECT count(*) FROM _prisma_migrations) AS migrations;'
+$sql | docker exec -i tt-restore psql -U techticket -d techticket
+
+docker rm -f tt-restore
+```
+
+Comparer avec la production : même requête via `echo '<requête>' | dcp exec -T postgres psql -U techticket -d techticket`.
+
+| Date | Sauvegarde testée | Résultat | Durée (RTO) |
+|---|---|---|---|
+| 03/12/2026 | sauvegarde du 03/12/2026 | ✅ comptes identiques à la production | à compléter |
+
+### ⚠️ Restauration en production — UNIQUEMENT en cas de perte de données
+
+> Ne jamais lancer « pour tester » : `--clean` **supprime** les données actuelles avant de restaurer.
+> Faire d'abord une sauvegarde de l'état actuel (`sudo ./scripts/backup.sh`), même s'il est abîmé.
+
+```bash
+cd /opt/techticket
+ls -lh /var/backups/techticket                       # choisir le fichier à restaurer
+DUMP=/var/backups/techticket/techticket-AAAA-MM-JJ_HHMM.dump
+
+dcp stop api web                                     # coupe l'application (plus d'écritures)
+dcp exec -T postgres pg_restore -U techticket -d techticket \
+  --clean --if-exists --no-owner --exit-on-error < "$DUMP"
+dcp up -d
+dcp ps                                               # api (healthy), web Up
+```
+
+Serveur perdu : reconstruire avec les sections 3 à 11 et 14, envoyer le dernier `.dump` depuis le PC
+(`scp <fichier>.dump <utilisateur>@<domaine>:/tmp/`), puis appliquer la procédure ci-dessus avec `DUMP=/tmp/<fichier>.dump`.
