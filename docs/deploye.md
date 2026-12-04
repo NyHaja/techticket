@@ -12,7 +12,7 @@
 | Taille | 2 vCPU / 4 Go RAM / 40 Go SSD |
 | Localisation | France> |
 | Nom d'hôte | techticket-prod |
-| Domaine | 15-235-90-108.sslip.io |
+| Domaine | mon_site.sslip.io |
 | Date de création | 20/10/2026 |
 
 Accès de secours : console KVM et mode rescue dans l'espace client OVH.
