@@ -12,7 +12,7 @@
 | Taille | 2 vCPU / 4 Go RAM / 40 Go SSD |
 | Localisation | France> |
 | Nom d'hôte | techticket-prod |
-| Domaine | mon_site.sslip.io |
+| Domaine | `<ip-avec-tirets>.sslip.io` (valeur réelle : `DOMAIN` dans `.env.prod`) |
 | Date de création | 20/10/2026 |
 
 Accès de secours : console KVM et mode rescue dans l'espace client OVH.
@@ -214,6 +214,7 @@ unset ADMIN_PASSWORD    # supprime la variable de la mémoire du shell
 | 29/10/2026 | premier déploiement en production | Ny Haja |
 | 03/12/2026 | Déploiement continu sur tag (v0.1.1) | Ny Haja |
 | 03/12/2026 | Sauvegardes automatiques + test de restauration | Ny Haja |
+| 04/12/2026 | Supervision externe (UptimeRobot, contrôle du certificat) | Ny Haja |
 
 ## 14. Déploiement d'une nouvelle version (CD)
 
@@ -444,3 +445,96 @@ dcp ps                                               # api (healthy), web Up
 
 Serveur perdu : reconstruire avec les sections 3 à 11 et 14, envoyer le dernier `.dump` depuis le PC
 (`scp <fichier>.dump <utilisateur>@<domaine>:/tmp/`), puis appliquer la procédure ci-dessus avec `DUMP=/tmp/<fichier>.dump`.
+
+## 16. Supervision et incidents
+
+### Supervision en place
+
+| Ce qui est surveillé | Outil | Fréquence | Alerte |
+|---|---|---|---|
+| API de bout en bout (Caddy → API → PostgreSQL → Redis) : `https://<domaine>/api/health`, mot-clé `"status":"ok"` | UptimeRobot (moniteur Keyword, incident si le mot-clé **n'existe pas**) | 5 min | e-mail DOWN / UP |
+| Frontend : `https://<domaine>/` | UptimeRobot | 5 min | e-mail DOWN / UP |
+| Expiration du certificat HTTPS (< 7 jours) | GitHub Actions `.github/workflows/cert-check.yml` (secret de dépôt `SITE_DOMAIN`) | chaque jour 6 h 17 UTC | e-mail d'échec du workflow |
+| Sauvegarde nocturne | healthchecks.io (voir section 15) | chaque jour 3 h 15 | e-mail si aucun ping |
+
+Tous les outils sont **extérieurs au serveur** : une panne complète du VPS est quand même détectée.
+
+À savoir :
+- UptimeRobot (offre gratuite) ne surveille pas les certificats, d'où le workflow GitHub.
+- GitHub envoie l'e-mail d'échec à la dernière personne ayant modifié la ligne `cron`
+  (réglage du compte : *Settings → Notifications → Actions → failed workflows*).
+- Dans un dépôt public, GitHub désactive les workflows planifiés après 60 jours sans activité (e-mail d'avertissement avant).
+- Test manuel du certificat : *Actions → Certificat HTTPS → Run workflow* → `Certificat valide jusqu'au … (encore N jours)`.
+
+Tester les alertes (à refaire après tout changement de configuration ; le site est coupé quelques minutes) :
+
+```bash
+cd /opt/techticket
+dcp stop api      # → e-mail DOWN « API » (5 à 10 min) ; le moniteur Frontend reste vert
+dcp start api     # → e-mail UP
+dcp stop web      # → e-mail DOWN pour les deux moniteurs (Caddy ne répond plus)
+dcp start web     # → e-mails UP
+```
+
+> Un moniteur n'est validé qu'après l'avoir vu passer du vert au rouge **puis** du rouge au vert.
+
+### Procédure d'incident (alerte reçue)
+
+Suivre les étapes dans l'ordre et noter l'heure de chacune (pour le journal ci-dessous).
+
+**1. Confirmer** : ouvrir le site dans un navigateur et regarder les deux moniteurs UptimeRobot.
+
+| Moniteurs en rouge | Piste |
+|---|---|
+| API seulement | API, PostgreSQL ou Redis (le frontend est servi par Caddy) |
+| API + Frontend | Caddy (`web`), Docker ou le serveur entier |
+
+**2. Se connecter et regarder l'état des services**
+
+```bash
+ssh <utilisateur>@<domaine>
+cd /opt/techticket
+dcp ps -a                         # un service Exited / unhealthy / Restarting ?
+dcp logs --tail 100 api           # ou web, postgres, redis
+curl -s https://<domaine>/api/health
+```
+
+Si SSH ne répond pas : passer directement à l'étape 6.
+
+**3. Un déploiement vient d'avoir lieu ?** → revenir à la version précédente (section 14) :
+
+```bash
+cat .env.version                  # version actuelle
+./scripts/deploy.sh <version précédente>
+```
+
+**4. Vérifier les ressources**
+
+```bash
+df -h /                           # disque plein ? (logs, images, sauvegardes)
+free -h                           # mémoire
+docker system df                  # place prise par Docker
+sudo journalctl -p err -n 50 --no-pager   # erreurs système récentes
+```
+
+Disque plein : `docker image prune -f`, puis vérifier `/var/backups/techticket`. Ne jamais `down -v`.
+
+**5. Redémarrer le service en cause**
+
+```bash
+dcp restart api                   # ou web / redis / postgres
+dcp ps                            # attendu : api (healthy), web Up
+```
+
+**6. Serveur injoignable** : espace client OVH → redémarrage du VPS, ou console KVM / mode rescue (section 12).
+En dernier recours : reconstruire le serveur (sections 3 à 11, 14) et restaurer la dernière sauvegarde (section 15).
+
+**7. Après l'incident** : attendre les e-mails UP, puis remplir le journal ci-dessous.
+Si la cause est corrigeable dans le code ou la configuration : ouvrir une issue.
+
+### Journal des incidents
+
+| Date | Durée (MTTR) | Symptôme | Cause | Correction / action |
+|---|---|---|---|---|
+| 04/12/2026 | à compléter (durée UptimeRobot) | Moniteur API DOWN dès sa création | condition du mot-clé inversée (alerte si le mot-clé existe) | condition corrigée : incident si le mot-clé n'existe pas |
+| 04/12/2026 | à compléter (durée UptimeRobot) | API puis Frontend DOWN (test volontaire) | `dcp stop api` puis `dcp stop web` | `dcp start` ; alertes e-mail DOWN et UP reçues pour les deux moniteurs |
