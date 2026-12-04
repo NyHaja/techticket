@@ -13,6 +13,7 @@ import { APP_GUARD } from '@nestjs/core';
 import { ThrottlerGuard, ThrottlerModule } from '@nestjs/throttler';
 import { AuthGuard } from './auth/auth.guard.js';
 import { RolesGuard } from './auth/roles.guard.js';
+import { ReferenceModule } from './reference/reference.module.js';
 
 
 @Module({
@@ -26,6 +27,7 @@ import { RolesGuard } from './auth/roles.guard.js';
     HealthModule,
     RedisModule,
     AuthModule,
+    ReferenceModule,
   ],
   providers: [
     // 1. anti-abus
