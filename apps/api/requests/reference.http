@@ -1,0 +1,19 @@
+@base = http://localhost:3000/api
+
+### F1. Déconnexion (pour partir d'une session vide)
+POST {{base}}/auth/logout
+
+### F2. Catégories sans être connecté (401)
+GET {{base}}/categories
+
+### F3. Connexion employé (200)
+POST {{base}}/auth/login
+Content-Type: application/json
+
+{ "email": "employe@techticket.local", "password": "DEVELOPPEMENT" }
+
+### F4. Catégories (200 : actives uniquement, triées par nom)
+GET {{base}}/categories
+
+### F5. Priorités (200 : Urgent → Faible, avec targetHours)
+GET {{base}}/priorities
