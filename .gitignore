@@ -29,3 +29,6 @@ Thumbs.db
 # Others
 CLAUDE.md
 src/generated/
+
+# build info
+apps/api/tsconfig.build.tsbuildinfo
